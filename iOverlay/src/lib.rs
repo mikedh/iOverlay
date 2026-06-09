@@ -191,6 +191,10 @@
 
 #![no_std]
 extern crate alloc;
+// Test-only: the unit-test harness + dev-deps (e.g. proptest) need `std`.
+// Does not affect the shipped `no_std` library.
+#[cfg(test)]
+extern crate std;
 
 pub mod build;
 pub mod core;

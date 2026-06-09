@@ -4,6 +4,7 @@ use crate::geom::line_range::LineRange;
 use crate::geom::x_segment::XSegment;
 use crate::segm::segment::Segment;
 use crate::segm::winding::WindingCount;
+use crate::split::convergence::{ConvergenceGuard, GuardAction};
 use crate::split::snap_radius::SnapRadius;
 use crate::split::solver::SplitSolver;
 use alloc::vec::Vec;
@@ -55,6 +56,7 @@ where
         let mut any_intersection = false;
 
         let mut snap_radius = snap_radius;
+        let mut guard = ConvergenceGuard::new(segments.len());
 
         while need_to_fix && segments.len() > 2 {
             need_to_fix = false;
@@ -62,6 +64,7 @@ where
 
             let radius = snap_radius.radius::<I>();
 
+            let mut round_count = 0usize;
             for (i, si) in segments.iter().enumerate() {
                 let time = si.x_segment.a.x;
                 let si_range = si.x_segment.y_range().into();
@@ -74,6 +77,7 @@ where
 
                     let is_round = Self::cross(this_index, scan_index, this, scan, &mut self.marks, radius);
 
+                    round_count += is_round as usize;
                     need_to_fix = is_round || need_to_fix;
                 }
 
@@ -84,12 +88,20 @@ where
                 return any_intersection;
             }
 
-            any_intersection = true;
             tree.clear();
 
-            self.apply(segments, &mut reusable_buffer, solver, store);
+            // Convergence policy (see `split::convergence`): detect the divergent
+            // snap-rounding cascade and escalate the snap radius instead of
+            // committing, with a provable bound on passes + segment growth.
+            if let GuardAction::Escalate = guard.decide(round_count, segments.len(), &mut snap_radius) {
+                need_to_fix = true;
+                continue;
+            }
 
+            any_intersection = true;
+            self.apply(segments, &mut reusable_buffer, solver, store);
             snap_radius.increment();
+            guard.note_applied(segments.len(), &mut snap_radius);
         }
 
         any_intersection

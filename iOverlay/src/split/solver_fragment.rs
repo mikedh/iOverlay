@@ -2,6 +2,7 @@ use crate::core::edge_data::OverlayEdgeData;
 use crate::core::solver::Solver;
 use crate::segm::segment::Segment;
 use crate::segm::winding::WindingCount;
+use crate::split::convergence::{ConvergenceGuard, GuardAction, marks_cap};
 use crate::split::cross_solver::{CrossSolver, CrossType, EndMask};
 use crate::split::fragment::Fragment;
 use crate::split::grid_layout::{BorderVSegment, FragmentBuffer, GridLayout};
@@ -38,6 +39,7 @@ where
         let mut any_intersection = false;
 
         let mut snap_radius = snap_radius;
+        let mut guard = ConvergenceGuard::new(segments.len());
 
         while need_to_fix && segments.len() > 2 {
             self.marks.clear();
@@ -47,7 +49,18 @@ where
                 buffer.add_segment(i, segment.x_segment);
             }
 
-            need_to_fix = self.process(snap_radius.radius::<I>(), &mut buffer, solver);
+            // Cap the per-pass marks: dense collinear overlap makes `bin_split`
+            // O(K²) in marks with `round_count`=0 (invisible to the convergence
+            // guard). If we hit the cap the grid solver can't bound this input —
+            // hand the current segments to `tree_split`, whose expiring sweep is
+            // bounded on dense overlap. (Mirrors the `list_split → tree_split`
+            // fallback; the fallback is always correct, so the cap is generous.)
+            let cap = marks_cap(segments.len());
+            let round_count = self.process(snap_radius.radius::<I>(), &mut buffer, solver, cap);
+            if self.marks.len() >= cap {
+                return self.tree_split(snap_radius, segments, solver, store);
+            }
+            need_to_fix = round_count != 0;
 
             #[cfg(debug_assertions)]
             debug_assert!(buffer.is_on_border_sorted());
@@ -70,49 +83,68 @@ where
                 return any_intersection;
             }
 
-            any_intersection = true;
             buffer.clear();
 
+            // Convergence policy (see `split::convergence`; shared with tree_split).
+            if let GuardAction::Escalate = guard.decide(round_count, segments.len(), &mut snap_radius) {
+                need_to_fix = true;
+                continue;
+            }
+
+            any_intersection = true;
             self.apply(segments, &mut reusable_buffer, solver, store);
 
             snap_radius.increment();
+            guard.note_applied(segments.len(), &mut snap_radius);
         }
 
         any_intersection
     }
 
+    /// Runs intersection detection over every grid bin and returns the number of
+    /// crossings that had to be snap-rounded (the convergence-guard signal).
+    /// Stops accumulating once `self.marks` reaches `cap` (the dense-overlap
+    /// backstop — the caller then falls back to `tree_split`).
     #[inline]
-    fn process(&mut self, radius: I::Wide, buffer: &mut FragmentBuffer<I>, _solver: &Solver) -> bool {
+    fn process(
+        &mut self,
+        radius: I::Wide,
+        buffer: &mut FragmentBuffer<I>,
+        _solver: &Solver,
+        cap: usize,
+    ) -> usize {
         #[cfg(feature = "allow_multithreading")]
         {
             if _solver.multithreading.is_some() {
-                return self.parallel_split(radius, buffer);
+                return self.parallel_split(radius, buffer, cap);
             }
         }
 
-        self.serial_split(radius, buffer)
+        self.serial_split(radius, buffer, cap)
     }
 
     #[inline]
-    fn serial_split(&mut self, radius: I::Wide, buffer: &mut FragmentBuffer<I>) -> bool {
-        let mut is_any_round = false;
+    fn serial_split(&mut self, radius: I::Wide, buffer: &mut FragmentBuffer<I>, cap: usize) -> usize {
+        let mut round_count = 0;
         for group in buffer.groups.iter_mut() {
             if group.is_empty() {
                 continue;
             }
-            let any_round = Self::bin_split(radius, group, &mut self.marks);
-            is_any_round = is_any_round || any_round;
+            round_count += Self::bin_split(radius, group, &mut self.marks, cap);
+            if self.marks.len() >= cap {
+                break;
+            }
         }
-        is_any_round
+        round_count
     }
 
     #[cfg(feature = "allow_multithreading")]
-    fn parallel_split(&mut self, radius: I::Wide, buffer: &mut FragmentBuffer<I>) -> bool {
+    fn parallel_split(&mut self, radius: I::Wide, buffer: &mut FragmentBuffer<I>, cap: usize) -> usize {
         use rayon::iter::IntoParallelRefMutIterator;
         use rayon::iter::ParallelIterator;
 
         struct TaskResult<I: IntNumber> {
-            any_round: bool,
+            round_count: usize,
             marks: Vec<LineMark<I>>,
         }
 
@@ -124,20 +156,22 @@ where
             .par_iter_mut()
             .map(|group| {
                 let mut marks = Vec::with_capacity(marks_capacity);
-                let any_round = Self::bin_split(radius, group, &mut marks);
-                TaskResult { any_round, marks }
+                // Each task caps its own marks; the caller checks the merged
+                // total against `cap` and falls back to tree_split on overflow.
+                let round_count = Self::bin_split(radius, group, &mut marks, cap);
+                TaskResult { round_count, marks }
             })
             .collect();
 
-        let mut is_any_round = false;
+        let mut round_count = 0;
         let mut size = 0;
         for result in results.iter() {
-            is_any_round = is_any_round || result.any_round;
+            round_count += result.round_count;
             size += result.marks.len();
         }
 
         if size == 0 {
-            return false;
+            return 0;
         }
 
         if self.marks.capacity() < size {
@@ -149,19 +183,31 @@ where
             self.marks.append(&mut result.marks);
         }
 
-        is_any_round
+        round_count
     }
 
-    fn bin_split(radius: I::Wide, fragments: &mut [Fragment<I>], marks: &mut Vec<LineMark<I>>) -> bool {
+    /// Returns the number of crossings in this bin that had to be snap-rounded.
+    /// Bails out once `marks` reaches `cap` — a dense bin's nested loop is O(K²)
+    /// in marks (collinear overlaps emit up to 4 each), so the cap bounds the
+    /// marks vector for any input; the caller then falls back to `tree_split`.
+    fn bin_split(
+        radius: I::Wide,
+        fragments: &mut [Fragment<I>],
+        marks: &mut Vec<LineMark<I>>,
+        cap: usize,
+    ) -> usize {
         if fragments.len() < 2 {
-            return false;
+            return 0;
         }
 
         fragments.sort_unstable_by_key(|a| a.rect.min_y);
 
-        let mut any_round = false;
+        let mut round_count = 0;
 
         for (i, fi) in fragments.iter().enumerate().take(fragments.len() - 1) {
+            if marks.len() >= cap {
+                break;
+            }
             for fj in fragments.iter().skip(i + 1) {
                 if fi.rect.max_y < fj.rect.min_y {
                     break;
@@ -178,11 +224,11 @@ where
                     Self::cross_fragments(fj, fi, radius, marks)
                 };
 
-                any_round = any_round || is_round
+                round_count += is_round as usize;
             }
         }
 
-        any_round
+        round_count
     }
 
     fn on_border_split(
