@@ -11,69 +11,60 @@
 //! crossings, so a naive loop can multiply the segment count every pass (the
 //! "isogrid"/"ring" cascade) — unbounded time and memory.
 //!
-//! ## Three regimes, distinguished by their APPLY trajectory
+//! ## The policy: catch a cascade BEFORE it commits, but only on large inputs
 //!
-//! The hard part is that `round_count` (how many crossings were snap-rounded)
-//! alone cannot classify an input *before* committing a split — its magnitude is
-//! ordered the wrong way:
+//! Each pass reports `round_count` — how many crossings had to be snap-rounded.
+//! When that is pervasive (`round_count * 3 > segments`) the radius is too fine:
+//! committing the split would snap-round into a fresh thicket of crossings and
+//! the segment count explodes. So we **escalate** — raise the snap radius and
+//! redo the pass *without committing* — and if a radius doubling stops reducing
+//! `round_count` (the radius-insensitive "ring" case) we jump straight to the
+//! collapse radius. Escalating *before* the commit is what bounds memory: a real
+//! cascade (e.g. a ring union of ~20k segments that would balloon to ~130k in one
+//! apply) never grows, because the explosive apply is never performed.
 //!
-//! | regime | example | `round_count / segs` | what one `apply` does |
-//! |---|---|---|---|
-//! | **converging** | dense projection slice of thin real triangles | 3.2 (HIGH) | resolves it (round → 0) |
-//! | **diverging**  | isogrid snap cascade | 0.37 (LOW) | grows segments ~1.7× |
-//! | **stalled**    | ring_DFM1 fractional interior crossings | high | grows / round stays high |
-//!
-//! The converging slice has a *higher* `round_count` ratio than the diverging
-//! cascade, so escalating on `round_count*3 > segments` collapses the slice
-//! (→ degenerate slivers / speckles) while *under*-reacting to a grown cascade.
-//! The reliable signal is the **post-`apply` trajectory**, so the policy is
-//! **apply-first**: commit at least one split, then escalate only on observed
-//! non-convergence —
-//!
-//! - **diverging** is caught by *multiplicative growth*: an `apply` that grows
-//!   the segment count ≥1.5× (only marks can grow segments, so this is a true
-//!   cascade) → escalate.
-//! - **stalled** is caught by the *round gate*: `round_count*3 > segments` after
-//!   we have already applied at least once → the radius is not resolving it →
-//!   escalate; if escalation keeps failing, jump straight to the collapse radius.
-//! - **converging** trips neither (grows <1.5×, `round_count` falls below the
-//!   gate as it resolves) → it just commits and finishes, never escalated.
-//!
-//! Escalating an already-converged input is harmless: the next detection finds
-//! no marks and the loop returns the committed result, so the growth signal can
-//! never over-collapse a finished union.
+//! Crucially this fires **only on large inputs** ([`GUARD_MIN_SEGMENTS`], set to
+//! the `list`→`tree` solver boundary). Below it, two things are true: the union
+//! is `O(n²)`-cheap and, if it *does* cascade, it grows past the boundary and
+//! `list_split` hands it to `tree_split` (which is guarded) — AND, decisively, a
+//! small *dense but converging* union (e.g. a projection cross-section of thin
+//! real triangles: high `round_count`, yet it resolves in one apply) MUST be
+//! committed at the fine radius. Escalating such a union snaps its slivers
+//! together into degenerate, near-zero-area rings (the `test_project_no_speckles`
+//! regression). `round_count` magnitude cannot tell that converging slice from a
+//! cascade (the slice's ratio is actually *higher*), so the size gate, not the
+//! ratio, is what protects it: small unions are never escalated, they just commit
+//! and converge.
 //!
 //! ## Why this is bounded for ANY input
 //!
-//! Commits only happen while neither signal fires, i.e. growth is sub-1.5× and
-//! `round_count` is below the gate — a decaying regime. The cumulative growth cap
-//! ([`MAX_GROWTH_FACTOR`]) and the hard [`MAX_PASSES`] cap make the
-//! `O(n₀)`-memory / bounded-passes guarantee explicit and independent of the
-//! input (proven on the state machine by the `proptest` below). The output for
-//! inputs that only converge at the collapse radius is whatever integer
-//! snap-rounding yields there — bounded and valid, not minimal-radius-optimal
-//! (iOverlay is a snap-rounding boolean, not an exact-predicate one).
+//! `snap_radius` increases every escalation and saturates at the collapse radius
+//! (`is_maxed`), after which the guard always commits — so passes are bounded.
+//! The pre-apply escalation caps per-apply growth on large inputs; the cumulative
+//! growth cap ([`MAX_GROWTH_FACTOR`]) bounds any cascade that slips below the
+//! ratio gate while still growing; and [`MAX_PASSES`] is a hard ceiling. Together
+//! they give `O(n₀)` peak memory and bounded passes for ANY input — proven on the
+//! state machine by the `proptest` below. The output for inputs that only
+//! converge at the collapse radius is whatever integer snap-rounding yields there
+//! — bounded and valid, not minimal-radius-optimal (iOverlay is a snap-rounding
+//! boolean, not an exact-predicate one).
 
 use crate::split::snap_radius::SnapRadius;
 
-/// Only inputs this large are escalated; smaller ones are `O(n²)`-cheap and
-/// always committed. Gating here also keeps the radius from escalating on tiny /
-/// narrow-int inputs where a large radius would overflow the coordinate type.
-const GUARD_MIN_SEGMENTS: usize = 1024;
-
-/// Consecutive *stalled* escalations (radius doubled, `round_count` still not
-/// dropping) before jumping straight to the collapse radius. Small so the
-/// radius-insensitive "ring" case resolves fast; ≥2 so a union that merely needs
-/// a slightly coarser radius gets a chance to converge there before collapsing.
-const MAX_ESCAL_STALL: usize = 2;
+/// Inputs at least this large are subject to the pre-apply cascade gate; smaller
+/// ones are always committed (they are `O(n²)`-cheap, `list_split` escalates them
+/// to the guarded `tree_split` if they grow, and a small dense *converging* union
+/// must commit at the fine radius rather than be collapsed). Kept equal to the
+/// `list`→`tree` routing boundary (`Solver::MAX_SPLIT_LIST_COUNT`, 4000), so the
+/// gate's scope matches which solver actually handles cascade-prone sizes.
+const GUARD_MIN_SEGMENTS: usize = 4_000;
 
 /// Cumulative growth cap: if `apply` ever grows the segment count past
 /// `n₀ · MAX_GROWTH_FACTOR`, force the collapse radius. A *cumulative* bound (not
 /// a per-pass ratio, which integer-truncated growth just under the ratio can
 /// evade) so it bounds peak memory to a fixed multiple of the input for ANY
-/// growth trajectory. Generous: realistic unions grow only a few ×, so it never
-/// fires on legitimate geometry — the explicit `O(n₀)` guarantee, while the
-/// growth/round signals do the real work.
+/// growth trajectory — covering a cascade whose `round_count` stays just below
+/// the ratio gate while it grows. Generous: realistic unions grow only a few ×.
 const MAX_GROWTH_FACTOR: usize = 64;
 
 /// Absolute ceiling on loop passes — a backstop independent of the radius ramp
@@ -113,19 +104,9 @@ pub(super) enum GuardAction {
 pub(super) struct ConvergenceGuard {
     /// Segment count at solve start, for the cumulative growth cap.
     initial_len: usize,
-    /// Segment count after the previous `apply`, to measure per-apply growth.
-    prev_len: usize,
     /// `round_count` at the previous escalation, to detect a radius doubling that
-    /// stopped reducing rounding (→ jump to the collapse radius).
+    /// stopped reducing rounding (→ jump straight to the collapse radius).
     prev_round: usize,
-    /// The last committed `apply` grew the segment count ≥1.5× (a cascade signal).
-    grew_fast: bool,
-    /// At least one split has been committed this solve (enables escalation —
-    /// "apply-first": a converging input gets to commit before we ever escalate).
-    has_applied: bool,
-    /// Consecutive stalled escalations — jump to the collapse radius at
-    /// [`MAX_ESCAL_STALL`].
-    escal_stall: usize,
     /// Loop passes so far (for [`MAX_PASSES`]).
     pass: usize,
     #[cfg(test)]
@@ -140,11 +121,7 @@ impl ConvergenceGuard {
     pub(super) fn new(initial_len: usize) -> Self {
         Self {
             initial_len,
-            prev_len: initial_len,
             prev_round: usize::MAX,
-            grew_fast: false,
-            has_applied: false,
-            escal_stall: 0,
             pass: 0,
             #[cfg(test)]
             max_segments: initial_len,
@@ -174,23 +151,18 @@ impl ConvergenceGuard {
             snap_radius.set_maxed();
         }
 
-        // Apply-first: small inputs are O(n²)-cheap and a maxed radius must commit
-        // (the collapse radius always converges), so commit unconditionally.
-        if snap_radius.is_maxed() || segments <= GUARD_MIN_SEGMENTS {
-            return GuardAction::Apply;
-        }
-
-        // Non-convergence signals (observed from the trajectory):
-        //   - diverging: the previous apply grew the segments ≥1.5× (cascade);
-        //   - stalled:   round_count is still high vs the segment count.
-        let not_converging = self.grew_fast || round_count.saturating_mul(3) > segments;
-
-        // Escalate only AFTER at least one committed apply (apply-first), so a
-        // converging input — even one with a high first-pass round_count — gets to
-        // commit and finish instead of being collapsed.
-        if not_converging && self.has_applied {
-            self.escal_stall += 1;
-            if round_count < self.prev_round && self.escal_stall < MAX_ESCAL_STALL {
+        // Cascade gate (large inputs only): pervasive snap-rounding means the
+        // radius is too fine — escalate WITHOUT committing the explosive apply.
+        // If a doubling stopped reducing round_count, jump to the collapse radius.
+        // Small inputs (< GUARD_MIN_SEGMENTS) are never escalated: they commit and
+        // converge at the fine radius (escalating a small dense-but-converging
+        // union would over-merge it into speckles), and a small union that truly
+        // cascades grows past the boundary into the guarded tree_split.
+        if segments > GUARD_MIN_SEGMENTS
+            && round_count.saturating_mul(3) > segments
+            && !snap_radius.is_maxed()
+        {
+            if round_count < self.prev_round {
                 self.prev_round = round_count;
                 snap_radius.increment();
             } else {
@@ -202,19 +174,15 @@ impl ConvergenceGuard {
         GuardAction::Apply
     }
 
-    /// Record the post-`apply` segment count: measure per-apply growth (the
-    /// cascade signal) and enforce the cumulative growth cap (the explicit
-    /// `O(n₀)`-memory guarantee that no growth trajectory can evade).
+    /// Record the post-`apply` segment count and enforce the cumulative growth
+    /// cap — the explicit `O(n₀)`-memory guarantee that no growth trajectory can
+    /// evade (it backs up the pre-apply gate for a cascade whose `round_count`
+    /// stays just below the ratio while the segment count still climbs).
     pub(super) fn note_applied(&mut self, segments: usize, snap_radius: &mut SnapRadius) {
         #[cfg(test)]
         {
             self.max_segments = self.max_segments.max(segments);
         }
-
-        // ≥1.5× growth this apply (`segments * 2 >= prev_len * 3`).
-        self.grew_fast = segments.saturating_mul(2) >= self.prev_len.saturating_mul(3);
-        self.prev_len = segments;
-        self.has_applied = true;
 
         if self.backstop_enabled()
             && segments >= self.initial_len.saturating_mul(MAX_GROWTH_FACTOR)
@@ -262,11 +230,11 @@ mod tests {
     }
 
     /// Model one split solve as a pure (round_count, growth) sequence and run the
-    /// guard to a fixpoint. `round_of(pass, segs) -> round` is this pass's
-    /// detected round_count; `apply_growth(segs) -> new_segs` is what a committed
-    /// apply does. Escalation neither commits nor grows. A maxed radius collapses
-    /// → the next apply converges. An apply that reports the SAME segment count
-    /// (no growth) is treated as a converged fixpoint. Returns (passes, peak, ok).
+    /// guard to a fixpoint. `round_of(pass, segs) -> round` is this pass's detected
+    /// round_count; `apply_growth(segs) -> new_segs` is what a committed apply
+    /// does. Escalation neither commits nor grows. A maxed radius collapses → the
+    /// next apply converges; an apply that does not change the count converges.
+    /// Returns (passes, peak_segments, converged).
     fn drive(
         mut guard: ConvergenceGuard,
         n0: usize,
@@ -276,19 +244,10 @@ mod tests {
         let mut sr = high_radius();
         let mut segs = n0;
         let mut converged = false;
-        // Generous hard stop so a buggy *test model* can't loop forever; the
-        // guard's own MAX_PASSES should always trip well before this.
         for model_pass in 0..1_000_000usize {
             let round = round_of(model_pass, segs);
             match guard.decide(round, segs, &mut sr) {
-                GuardAction::Escalate => {
-                    // No commit, no growth. A converged input (round → 0) re-detects
-                    // empty and the real solver returns; model that here.
-                    if round == 0 {
-                        converged = true;
-                        break;
-                    }
-                }
+                GuardAction::Escalate => { /* no commit, no growth */ }
                 GuardAction::Apply => {
                     let next = if sr.is_maxed() {
                         converged = true; // collapse radius resolves the split
@@ -313,7 +272,7 @@ mod tests {
     // ── Named regime cases ─────────────────────────────────────────────────
 
     #[test]
-    fn clean_input_commits_immediately_without_escalating() {
+    fn clean_input_commits_immediately() {
         // round_count = 0 (nothing to snap), no growth: the first apply converges.
         let guard = ConvergenceGuard::new(5000);
         let (passes, peak, converged) = drive(guard, 5000, |_, _| 0, |s| s);
@@ -323,74 +282,60 @@ mod tests {
     }
 
     #[test]
-    fn dense_converging_union_commits_and_is_never_escalated() {
-        // The `test_project_no_speckles` regression in miniature: a dense union
-        // with a HIGH first-pass round_count (3.2× segments) that resolves in ONE
-        // apply (round_count → 0), growing only ~1.1×. Apply-first must commit it
-        // and never escalate/collapse it (escalation here → over-merge → speckles).
-        let n0 = 2896;
-        let guard = ConvergenceGuard::new(n0);
-        let round_of = |pass: usize, _segs: usize| if pass == 0 { 9136 } else { 0 };
-        let grow = |s: usize| if s == 2896 { 3200 } else { s }; // 1.1×, then done
-        let (passes, peak, converged) = drive(guard, n0, round_of, grow);
-        assert!(converged);
-        assert!(passes <= 2, "should converge in ~1 apply, got {passes}");
-        assert_eq!(peak, 3200, "must commit the real split, not collapse it");
+    fn small_dense_converging_union_is_never_escalated() {
+        // The `test_project_no_speckles` regression in miniature: a SMALL union
+        // (< GUARD_MIN_SEGMENTS) with a HIGH first-pass round_count (3.2× segments)
+        // that resolves in one apply. The size gate must keep it from ever being
+        // escalated/collapsed (escalation here → over-merged slivers → speckles).
+        let n0 = 2896; // < 4000 → list_split → never gated
+        let mut guard = ConvergenceGuard::new(n0);
+        let mut sr = high_radius();
+        // Even with a pathologically high round_count, a sub-threshold union
+        // always commits.
+        assert!(matches!(guard.decide(9136, n0, &mut sr), GuardAction::Apply));
+        assert!(matches!(guard.decide(9136, n0, &mut sr), GuardAction::Apply));
+        assert!(!sr.is_maxed(), "a small union must not be collapsed");
     }
 
     #[test]
-    fn ring_flat_round_count_jumps_to_collapse_fast() {
-        // round_count high and FLAT (radius-insensitive), like ring_DFM1.
-        // Apply-first commits ONE pass; then the round gate fires and — round_count
-        // not dropping across escalations — jumps to collapse. Bounded, fast.
+    fn large_cascade_escalates_before_growing_and_jumps() {
+        // ring/isogrid: a LARGE input with pervasive, radius-insensitive rounding.
+        // The gate escalates BEFORE any apply (so the segment count never grows),
+        // and — round_count flat across the doubling — jumps to collapse. Peak ==
+        // n0: the explosive apply is never performed.
         let n0 = 20_000;
         let guard = ConvergenceGuard::new(n0);
-        let round_of = |_pass: usize, s: usize| s; // round == segs: way over the gate
-        let grow = |s: usize| s + s / 10; // 1.1× (stall, not a growth cascade)
+        let round_of = |_pass: usize, s: usize| s; // round == segs: way over the gate, flat
+        let grow = |s: usize| s.saturating_mul(10); // would explode IF ever applied pre-collapse
         let (passes, peak, converged) = drive(guard, n0, round_of, grow);
         assert!(converged);
-        assert!(passes <= 5, "ring-flat should jump fast, got {passes} passes");
-        assert!(peak <= n0 * 2, "stall must not grow much: peak {peak}");
+        assert!(passes <= 4, "should jump fast, got {passes} passes");
+        assert_eq!(peak, n0, "escalation must happen BEFORE any growth");
     }
 
     #[test]
-    fn diverging_cascade_caught_by_growth_signal() {
-        // isogrid-like: round_count is LOW relative to segments (below the gate),
-        // so only the multiplicative-growth signal catches it. Apply-first commits
-        // once (one 1.7× growth), then `grew_fast` escalates → jump. Bounded.
-        let n0 = 6643;
+    fn subgate_cascade_bounded_by_cumulative_cap() {
+        // A large cascade whose round_count stays just BELOW the ratio gate
+        // (round*3 <= segs) so the gate never fires, yet it grows 1.4× per apply.
+        // Only the cumulative cap bounds it.
+        let n0 = 8000;
         let guard = ConvergenceGuard::new(n0);
-        let round_of = |_pass: usize, s: usize| s / 4; // ratio 0.25 — below the round gate
-        let grow = |s: usize| (s * 17) / 10; // 1.7× ≥ 1.5× → grew_fast
-        let (passes, peak, converged) = drive(guard, n0, round_of, grow);
-        assert!(converged);
-        assert!(passes <= 6, "should jump within a couple escalations, got {passes}");
-        assert!(peak <= n0 * 2, "one growth then jump; peak {peak}");
-    }
-
-    #[test]
-    fn slow_subcascade_bounded_by_cumulative_cap() {
-        // Adversarial: growth 1.4× (just under the grew_fast threshold) with a
-        // below-gate round_count, so NEITHER the growth signal NOR the round gate
-        // fires and every pass commits. Only the cumulative cap bounds it.
-        let n0 = 4096;
-        let guard = ConvergenceGuard::new(n0);
-        let round_of = |_pass: usize, s: usize| s / 4; // below the gate
-        let grow = |s: usize| (s * 7) / 5; // 1.4× < 1.5×
+        let round_of = |_pass: usize, s: usize| s / 4; // 0.75·segs < segs → below the gate
+        let grow = |s: usize| (s * 7) / 5; // 1.4×
         let (passes, peak, converged) = drive(guard, n0, round_of, grow);
         assert!(converged, "cumulative cap must force convergence");
-        let bound = n0 * MAX_GROWTH_FACTOR * 2; // cap fires at n0·64; peak ≤ 1.4× past it
+        let bound = n0 * MAX_GROWTH_FACTOR * 2;
         assert!(peak <= bound, "peak {peak} exceeded bound {bound}");
         assert!(passes <= MAX_PASSES);
     }
 
     #[test]
-    fn slow_subcascade_is_unbounded_without_the_cap() {
-        // REPRODUCE THE HANG: identical 1.4×-growth / below-gate model with the
-        // cumulative cap DISABLED. Every pass commits (neither signal fires), so
-        // only MAX_PASSES stops it — by which point segments have exploded far
-        // past any O(n₀) bound. This is exactly the gap the cap closes.
-        let n0 = 4096;
+    fn subgate_cascade_is_unbounded_without_the_cap() {
+        // REPRODUCE THE HANG: identical below-gate 1.4×-growth cascade with the
+        // cumulative cap DISABLED. The gate never fires (round below ratio) and
+        // every pass commits, so only MAX_PASSES stops it — by which point the
+        // segment count has exploded far past any O(n₀) bound.
+        let n0 = 8000;
         let guard = ConvergenceGuard::with_growth_backstop_disabled(n0);
         let round_of = |_pass: usize, s: usize| s / 4;
         let grow = |s: usize| s.saturating_mul(7) / 5; // 1.4×, saturating
@@ -421,7 +366,6 @@ mod tests {
         fn guard_bounds_any_sequence(
             n0 in 1usize..100_000,
             round_num in prop::collection::vec(0usize..8, 1..40),
-            // per-pass growth numerator over 10 (10 = no growth … 30 = 3×).
             grow_num in prop::collection::vec(10usize..30, 1..40),
         ) {
             let rseq = round_num.clone();
@@ -431,7 +375,6 @@ mod tests {
             };
             let gseq = grow_num.clone();
             let grow = move |s: usize| {
-                // growth varies per pass; counter to make it pass-dependent via segs.
                 let g = gseq[(s ^ (s >> 7)) % gseq.len()];
                 s.saturating_mul(g) / 10
             };
@@ -440,14 +383,12 @@ mod tests {
 
             prop_assert!(passes <= MAX_PASSES + 4, "passes {passes} exceeded bound");
             prop_assert!(converged, "guard failed to reach convergence");
-            // Peak is a fixed multiple of n0, independent of the sequence.
             let bound = n0.saturating_mul(1 << 12);
             prop_assert!(peak <= bound, "peak {peak} exceeded O(n0) bound {bound} (n0={n0})");
         }
 
         /// Once the radius is maxed, the guard never escalates again (it must
-        /// commit), for any round_count — so the loop always makes progress to
-        /// termination.
+        /// commit), for any round_count — so the loop always makes progress.
         #[test]
         fn never_escalates_once_maxed(round in 0usize..10_000_000, segs in 1usize..1_000_000) {
             let mut guard = ConvergenceGuard::new(segs);
@@ -456,32 +397,19 @@ mod tests {
             prop_assert!(matches!(guard.decide(round, segs, &mut sr), GuardAction::Apply));
         }
 
-        /// A converging input — first apply grows little (<1.5×) and round_count
-        /// then stays below the gate — is NEVER escalated, for any size/start.
-        /// This is the `test_project_no_speckles` invariant at the policy layer.
+        /// A small input (< GUARD_MIN_SEGMENTS) is NEVER escalated, for any
+        /// round_count — it always commits. This is the `test_project_no_speckles`
+        /// invariant (small dense converging slices) at the policy layer.
         #[test]
-        fn converging_input_never_escalates(
-            n0 in 1usize..200_000,
-            start_round in 1usize..50_000_000,
+        fn small_input_never_escalates(
+            segs in 1usize..GUARD_MIN_SEGMENTS,
+            round in 0usize..50_000_000,
         ) {
-            let mut guard = ConvergenceGuard::new(n0.max(2048));
+            let mut guard = ConvergenceGuard::new(segs);
             let mut sr = high_radius();
-            let n = n0.max(2048);
-            // pass 0: high round, apply-first commits (grow 1.1×, < grew_fast).
-            prop_assert!(matches!(guard.decide(start_round, n, &mut sr), GuardAction::Apply));
-            let n1 = n + n / 10;
-            guard.note_applied(n1, &mut sr);
-            // subsequent passes: round below the gate, growth decays → always Apply.
-            let mut round = (n1 / 4).min(start_round);
-            let mut segs = n1;
-            for _ in 0..64 {
-                let action = guard.decide(round, segs, &mut sr);
-                prop_assert!(matches!(action, GuardAction::Apply), "escalated a converging input");
-                if round == 0 { break; }
-                round /= 2;
-                let next = segs + segs / 100; // <1.5×, decaying
-                guard.note_applied(next, &mut sr);
-                segs = next;
+            for _ in 0..8 {
+                prop_assert!(matches!(guard.decide(round, segs, &mut sr), GuardAction::Apply));
+                prop_assert!(!sr.is_maxed(), "a small union must never be collapsed");
             }
         }
     }
