@@ -65,6 +65,7 @@ where
         solver: &Solver,
         store: &mut D::Store,
     ) -> bool {
+        // P1 wires the hot-pixel `snap_round_split` switch here (see split::snap_round).
         let is_list = solver.is_list_split(segments);
         let snap_radius = solver.snap_radius();
         if is_list {

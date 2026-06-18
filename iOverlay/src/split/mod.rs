@@ -2,6 +2,7 @@ pub(crate) mod solver;
 
 mod convergence;
 mod cross_solver;
+mod snap_round;
 mod fragment;
 mod grid_layout;
 mod line_mark;
